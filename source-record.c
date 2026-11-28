@@ -4,6 +4,7 @@
 #include <util/platform.h>
 #include <util/threading.h>
 #include <util/dstr.h>
+#include <time.h>
 #include "version.h"
 #include "obs-websocket-api.h"
 
@@ -67,6 +68,7 @@ struct source_record_filter_context {
 	bool remove_after_record;
 	long long record_max_seconds;
 	int last_frontend_event;
+	volatile bool takesync_pending;
 };
 
 DARRAY(obs_source_t *) source_record_filters;
@@ -279,9 +281,55 @@ static const char *GetFormatExt(const char *format)
 	return format;
 }
 
+/* TakeSync: write <video>.json with the wall-clock time of the first video frame. */
+static void takesync_packet_cb(obs_output_t *output, struct encoder_packet *pkt, struct encoder_packet_time *pkt_time,
+			       void *param)
+{
+	struct source_record_filter_context *context = param;
+	if (pkt->type != OBS_ENCODER_VIDEO || !os_atomic_set_bool(&context->takesync_pending, false))
+		return;
+
+	/* cts = render time of this frame (os_gettime_ns clock); without timing data, dts_usec is the same clock */
+	uint64_t frame_ns = pkt_time ? pkt_time->cts
+				     : (uint64_t)(pkt->dts_usec * 1000 + (pkt->pts - pkt->dts) * 1000000000LL *
+										 pkt->timebase_num / pkt->timebase_den);
+	struct timespec now;
+	timespec_get(&now, TIME_UTC);
+	int64_t age_ns = (int64_t)(os_gettime_ns() - frame_ns);
+	double first_unix = (double)now.tv_sec + now.tv_nsec / 1e9 - age_ns / 1e9;
+
+	obs_data_t *settings = obs_output_get_settings(output);
+	const char *path = obs_data_get_string(settings, "path");
+	const char *name = path + strlen(path);
+	while (name > path && name[-1] != '/' && name[-1] != '\\')
+		name--;
+	const char *ext = os_get_path_extension(path);
+	struct dstr json_path = {0};
+	dstr_ncopy(&json_path, path, ext ? (size_t)(ext - path) : strlen(path));
+	dstr_cat(&json_path, ".json");
+	char fps[32];
+	snprintf(fps, sizeof(fps), "%d/%d", pkt->timebase_den, pkt->timebase_num);
+
+	obs_data_t *json = obs_data_create();
+	obs_data_set_string(json, "archivo", name);
+	obs_data_set_double(json, "primer_fotograma_unix", first_unix);
+	obs_data_set_string(json, "fps", fps);
+	if (!obs_data_save_json_safe(json, json_path.array, "tmp", NULL))
+		blog(LOG_WARNING, "[Source Record] TakeSync: failed to write %s", json_path.array);
+	obs_data_release(json);
+	dstr_free(&json_path);
+	obs_data_release(settings);
+	/* Removing here would deadlock (libobs holds pkt_callbacks_mutex); it is removed when the output stops. */
+}
+
 static void start_file_output_task(void *data)
 {
 	struct source_record_filter_context *context = data;
+	if (context->fileOutput) {
+		obs_output_remove_packet_callback(context->fileOutput, takesync_packet_cb, context);
+		obs_output_add_packet_callback(context->fileOutput, takesync_packet_cb, context);
+		os_atomic_set_bool(&context->takesync_pending, true);
+	}
 	if (obs_output_start(context->fileOutput)) {
 		context->start_failures = 0;
 		if (!context->output_active) {
@@ -439,6 +487,7 @@ static void *stop_output_thread_func(void *data)
 				}
 			}
 		}
+		obs_output_remove_packet_callback(so->output, takesync_packet_cb, so->context);
 		obs_output_release(so->output);
 		so->output = NULL;
 	}
@@ -549,6 +598,7 @@ static void stop_output_sync(struct source_record_filter_context *context, obs_o
 			}
 		}
 	}
+	obs_output_remove_packet_callback(output, takesync_packet_cb, context);
 }
 
 static const char *get_encoder_id(obs_data_t *settings)
@@ -3151,6 +3201,13 @@ static void websocket_stop_stream(obs_data_t *request_data, obs_data_t *response
 	obs_data_set_bool(response_data, "success", success);
 }
 
+static void websocket_takesync_version(obs_data_t *request_data, obs_data_t *response_data, void *param)
+{
+	UNUSED_PARAMETER(request_data);
+	UNUSED_PARAMETER(param);
+	obs_data_set_string(response_data, "version", "0.1.0");
+}
+
 bool obs_module_load(void)
 {
 	blog(LOG_INFO, "[Source Record] loaded version %s", PROJECT_VERSION);
@@ -3170,6 +3227,7 @@ bool obs_module_load(void)
 	obs_websocket_vendor_register_request(vendor, "replay_buffer_save", websocket_save_replay_buffer, NULL);
 	obs_websocket_vendor_register_request(vendor, "stream_start", websocket_start_stream, NULL);
 	obs_websocket_vendor_register_request(vendor, "stream_stop", websocket_stop_stream, NULL);
+	obs_websocket_vendor_register_request(vendor, "takesync_version", websocket_takesync_version, NULL);
 
 	return true;
 }
