@@ -10,7 +10,7 @@ This fork is the build used by [TakeSync](https://github.com/PGSCOM/TakeSync), w
 - Adds the obs-websocket vendor request `takesync_version`.
 - Releases the source from the filter's private view when a recording stops, so OBS can free it when switching scene collections (in 0.5.0 the source, filter and view kept each other alive).
 
-TakeSync ships the compiled DLL and the same change as a patch (`obs/source-record-takesync.patch`). The Windows x64 DLL for OBS 33 is also attached to each release here.
+The `TakeSync build` workflow compiles the Windows x64 plugin inside the OBS 33.0.1 source tree. Every push keeps the zip as a build artifact, and a tag like `0.5.0-takesync.3` publishes it as a release with its SHA-256. TakeSync pins one of these releases and checks the hash when it builds its installer.
 
 # Download
 
