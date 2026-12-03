@@ -4,13 +4,13 @@ Plugin for OBS Studio to make sources available to record via a filter
 
 ## TakeSync fork
 
-This branch (`takesync`) is the build used by [TakeSync](https://github.com/PGSCOM/TakeSync), which syncs Ableton Live takes with OBS video. Changes on top of Source Record 0.5.0:
+This fork is the build used by [TakeSync](https://github.com/PGSCOM/TakeSync), which syncs Ableton Live takes with OBS video. Changes on top of Source Record 0.5.0:
 
 - Writes `<video>.json` next to each recording, with the Unix time of the first video frame and the frame rate.
 - Adds the obs-websocket vendor request `takesync_version`.
 - Releases the source from the filter's private view when a recording stops, so OBS can free it when switching scene collections (in 0.5.0 the source, filter and view kept each other alive).
 
-TakeSync ships the compiled DLL and the same change as a patch (`obs/source-record-takesync.patch`).
+TakeSync ships the compiled DLL and the same change as a patch (`obs/source-record-takesync.patch`). The Windows x64 DLL for OBS 33 is also attached to each release here.
 
 # Download
 
