@@ -68,7 +68,7 @@ struct source_record_filter_context {
 	bool remove_after_record;
 	long long record_max_seconds;
 	int last_frontend_event;
-	volatile bool takesync_pending;
+	volatile bool takesync_done;
 };
 
 DARRAY(obs_source_t *) source_record_filters;
@@ -281,55 +281,57 @@ static const char *GetFormatExt(const char *format)
 	return format;
 }
 
-/* TakeSync: write <video>.json with the wall-clock time of the first video frame. */
-static void takesync_packet_cb(obs_output_t *output, struct encoder_packet *pkt, struct encoder_packet_time *pkt_time,
-			       void *param)
+/* TakeSync: hora Unix del primer fotograma de cada archivo, en <vídeo>.json. */
+#define TAKESYNC_VERSION "1"
+
+static void takesync_packet(obs_output_t *output, struct encoder_packet *pkt, struct encoder_packet_time *pkt_time,
+			    void *param)
 {
 	struct source_record_filter_context *context = param;
-	if (pkt->type != OBS_ENCODER_VIDEO || !os_atomic_set_bool(&context->takesync_pending, false))
+	if (!pkt || pkt->type != OBS_ENCODER_VIDEO || !pkt_time || os_atomic_load_bool(&context->takesync_done))
 		return;
+	os_atomic_set_bool(&context->takesync_done, true);
+	/* cts es el reloj os_gettime_ns del momento en que OBS genera el fotograma */
+	struct timespec ahora;
+	timespec_get(&ahora, TIME_UTC);
+	const uint64_t mono = os_gettime_ns();
+	const double unix_s = (double)ahora.tv_sec + (double)ahora.tv_nsec / 1e9 - (double)(int64_t)(mono - pkt_time->cts) / 1e9;
 
-	/* cts = render time of this frame (os_gettime_ns clock); without timing data, dts_usec is the same clock */
-	uint64_t frame_ns = pkt_time ? pkt_time->cts
-				     : (uint64_t)(pkt->dts_usec * 1000 + (pkt->pts - pkt->dts) * 1000000000LL *
-										 pkt->timebase_num / pkt->timebase_den);
-	struct timespec now;
-	timespec_get(&now, TIME_UTC);
-	int64_t age_ns = (int64_t)(os_gettime_ns() - frame_ns);
-	double first_unix = (double)now.tv_sec + now.tv_nsec / 1e9 - age_ns / 1e9;
-
-	obs_data_t *settings = obs_output_get_settings(output);
-	const char *path = obs_data_get_string(settings, "path");
-	const char *name = path + strlen(path);
-	while (name > path && name[-1] != '/' && name[-1] != '\\')
-		name--;
-	const char *ext = os_get_path_extension(path);
-	struct dstr json_path = {0};
-	dstr_ncopy(&json_path, path, ext ? (size_t)(ext - path) : strlen(path));
-	dstr_cat(&json_path, ".json");
-	char fps[32];
-	snprintf(fps, sizeof(fps), "%d/%d", pkt->timebase_den, pkt->timebase_num);
-
-	obs_data_t *json = obs_data_create();
-	obs_data_set_string(json, "archivo", name);
-	obs_data_set_double(json, "primer_fotograma_unix", first_unix);
-	obs_data_set_string(json, "fps", fps);
-	if (!obs_data_save_json_safe(json, json_path.array, "tmp", NULL))
-		blog(LOG_WARNING, "[Source Record] TakeSync: failed to write %s", json_path.array);
-	obs_data_release(json);
-	dstr_free(&json_path);
-	obs_data_release(settings);
-	/* Removing here would deadlock (libobs holds pkt_callbacks_mutex); it is removed when the output stops. */
+	obs_data_t *s = obs_output_get_settings(output);
+	const char *ruta = obs_data_get_string(s, "path");
+	const struct video_output_info *vi = video_output_get_info(obs_output_video(output));
+	if (ruta && *ruta && vi) {
+		/* nombre del archivo y ruta sin extensión, medidos sobre ruta (js se realoja al crecer) */
+		const char *barra = strrchr(ruta, '/');
+		const char *barra2 = strrchr(ruta, '\\');
+		if (barra2 > barra)
+			barra = barra2;
+		const char *archivo = barra ? barra + 1 : ruta;
+		const char *punto = strrchr(archivo, '.');
+		struct dstr js = {0};
+		dstr_ncopy(&js, ruta, punto ? (size_t)(punto - ruta) : strlen(ruta));
+		dstr_cat(&js, ".json");
+		obs_data_t *d = obs_data_create();
+		obs_data_set_string(d, "archivo", archivo);
+		obs_data_set_double(d, "primer_fotograma_unix", unix_s);
+		char fps[32];
+		snprintf(fps, sizeof(fps), "%u/%u", vi->fps_num, vi->fps_den);
+		obs_data_set_string(d, "fps", fps);
+		if (!obs_data_save_json_safe(d, js.array, "tmp", NULL))
+			blog(LOG_WARNING, "[Source Record] TakeSync: no se pudo escribir %s", js.array);
+		obs_data_release(d);
+		dstr_free(&js);
+	}
+	obs_data_release(s);
 }
 
 static void start_file_output_task(void *data)
 {
 	struct source_record_filter_context *context = data;
-	if (context->fileOutput) {
-		obs_output_remove_packet_callback(context->fileOutput, takesync_packet_cb, context);
-		obs_output_add_packet_callback(context->fileOutput, takesync_packet_cb, context);
-		os_atomic_set_bool(&context->takesync_pending, true);
-	}
+	/* Quitarlo dentro del propio callback bloquea OBS: se quita aquí, con la salida parada. */
+	obs_output_remove_packet_callback(context->fileOutput, takesync_packet, context);
+	os_atomic_set_bool(&context->takesync_done, false);
+	obs_output_add_packet_callback(context->fileOutput, takesync_packet, context);
 	if (obs_output_start(context->fileOutput)) {
 		context->start_failures = 0;
 		if (!context->output_active) {
@@ -427,6 +429,30 @@ static void source_record_replay_saved(void *data, calldata_t *cd)
 	bfree(path_fallback);
 }
 
+/* TakeSync: obs_view_set_source guarda una referencia fuerte a la fuente padre
+ * (y la mantiene activa). Mientras el canal la tenga, el padre no se destruye
+ * y por tanto tampoco este filtro: al cambiar de colección queda huérfana. */
+static void release_view_source(struct source_record_filter_context *context)
+{
+	if (!context->view)
+		return;
+	obs_source_t *view_source = obs_view_get_source(context->view, SOURCE_CHANNEL);
+	if (view_source) {
+		obs_view_set_source(context->view, SOURCE_CHANNEL, NULL);
+		obs_source_release(view_source);
+	}
+}
+
+/* param: referencia fuerte al filtro, tomada al encolar. */
+static void release_view_source_task(void *param)
+{
+	obs_source_t *filter = param;
+	struct source_record_filter_context *context = obs_obj_get_data(filter);
+	if (context && context->closing)
+		release_view_source(context);
+	obs_source_release(filter);
+}
+
 static void stop_output_complete_task(void *data)
 {
 	struct stop_output *so = data;
@@ -452,6 +478,9 @@ static void stop_output_complete_task(void *data)
 					if (parent)
 						obs_source_dec_showing(parent);
 				}
+				/* TakeSync: la vista ya no graba; si conserva la fuente padre,
+				 * padre -> filtro -> vista -> padre nunca se libera. */
+				release_view_source(context);
 			}
 
 			if (context->encoder || context->audioEncoder[0]) {
@@ -487,7 +516,6 @@ static void *stop_output_thread_func(void *data)
 				}
 			}
 		}
-		obs_output_remove_packet_callback(so->output, takesync_packet_cb, so->context);
 		obs_output_release(so->output);
 		so->output = NULL;
 	}
@@ -598,7 +626,6 @@ static void stop_output_sync(struct source_record_filter_context *context, obs_o
 			}
 		}
 	}
-	obs_output_remove_packet_callback(output, takesync_packet_cb, context);
 }
 
 static const char *get_encoder_id(obs_data_t *settings)
@@ -1551,6 +1578,20 @@ static void source_record_filter_update(void *data, obs_data_t *settings)
 		obs_weak_source_release(filter->audio_source);
 		filter->audio_source = NULL;
 	}
+
+	/* TakeSync: al cerrar (cambio de colección, salida) la vista debe soltar
+	 * al padre. Se hace en una tarea de la interfaz con una referencia al
+	 * filtro: soltar aquí al padre podría destruir este filtro en mitad de
+	 * su propio update o del callback de eventos del frontend. */
+	if (filter->closing && filter->view) {
+		obs_source_t *view_source = obs_view_get_source(filter->view, SOURCE_CHANNEL);
+		if (view_source) {
+			obs_source_release(view_source);
+			obs_source_t *self = obs_source_get_ref(filter->source);
+			if (self)
+				obs_queue_task(OBS_TASK_UI, release_view_source_task, self, false);
+		}
+	}
 }
 
 static void source_record_filter_save(void *data, obs_data_t *settings)
@@ -2301,7 +2342,7 @@ static obs_properties_t *source_record_filter_properties(void *data)
 	const char *track = obs_module_text("Track");
 	for (int i = 1; i <= MAX_AUDIO_MIXES; i++) {
 		char trackNameSetting[16];
-		snprintf(trackNameSetting, sizeof(trackNameSetting), "Track%dName", i);
+		snprintf(trackNameSetting, sizeof(trackNameSetting), "Track%dName", i + 1);
 		const char *trackName = config_get_string(config, "AdvOut", trackNameSetting);
 		if (trackName && strlen(trackName) > 0) {
 			obs_property_list_add_int(p, trackName, i);
@@ -3205,7 +3246,8 @@ static void websocket_takesync_version(obs_data_t *request_data, obs_data_t *res
 {
 	UNUSED_PARAMETER(request_data);
 	UNUSED_PARAMETER(param);
-	obs_data_set_string(response_data, "version", "0.1.0");
+	obs_data_set_string(response_data, "version", TAKESYNC_VERSION);
+	obs_data_set_bool(response_data, "success", true);
 }
 
 bool obs_module_load(void)
