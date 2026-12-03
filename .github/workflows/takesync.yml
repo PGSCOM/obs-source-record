@@ -1,0 +1,76 @@
+# Builds the Windows x64 plugin that TakeSync installs, inside the OBS source tree
+# (same steps as the manual build). Every run keeps the zip as an artifact; a tag
+# like 0.5.0-takesync.2 also publishes it, with its SHA-256, as a release.
+name: TakeSync build
+
+on:
+  push:
+    branches: [takesync]
+    tags: ["*-takesync.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  OBS_VERSION: "33.0.1"
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: plugin
+
+      - name: Checkout obs-studio ${{ env.OBS_VERSION }}
+        run: git clone --depth 1 --branch $env:OBS_VERSION --recurse-submodules --shallow-submodules https://github.com/obsproject/obs-studio.git obs
+
+      - name: Add the plugin to the OBS tree
+        run: |
+          Copy-Item -Recurse plugin obs\plugins\source-record
+          Add-Content obs\plugins\CMakeLists.txt "`nadd_subdirectory(source-record)"
+
+      - name: Configure
+        working-directory: obs
+        run: cmake --preset windows-x64 -G "Visual Studio 17 2022" -DENABLE_BROWSER=OFF
+
+      - name: Build
+        working-directory: obs
+        run: cmake --build build_x64 --config RelWithDebInfo --target source-record
+
+      - name: Package
+        id: package
+        run: |
+          $name = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "$env:GITHUB_SHA".Substring(0, 7) }
+          $zip = "source-record-$name-windows-x64.zip"
+          New-Item -ItemType Directory pkg\source-record\bin\64bit | Out-Null
+          Copy-Item obs\build_x64\plugins\source-record\RelWithDebInfo\source-record.dll pkg\source-record\bin\64bit\
+          Copy-Item -Recurse plugin\data pkg\source-record\data
+          Compress-Archive -Path pkg\source-record -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii "$zip.sha256"
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "SHA-256: $hash"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-record-windows-x64
+          path: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.zip }}.sha256
+          if-no-files-found: error
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: plugin
+        run: |
+          $zip = "..\${{ steps.package.outputs.zip }}"
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME $zip "$zip.sha256" --clobber
+          } else {
+            gh release create $env:GITHUB_REF_NAME $zip "$zip.sha256" --title "Source Record + TakeSync ($env:GITHUB_REF_NAME)" --notes "Windows x64 build for OBS 33, built by this repository's TakeSync workflow from tag $env:GITHUB_REF_NAME (OBS $env:OBS_VERSION source tree). Used by [TakeSync](https://github.com/PGSCOM/TakeSync). To install, copy the source-record folder into C:\ProgramData\obs-studio\plugins\ with OBS closed."
+          }
